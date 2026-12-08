@@ -1,0 +1,44 @@
+{
+  "created_utc": "2026-12-08T20:41:17.741346+00:00",
+  "total_normalized_rows": 196735,
+  "sources": {
+    "Best Buy": {
+      "input": "bestbuyG.zip",
+      "records_loaded": 51646,
+      "records_in_catalog": 51645,
+      "currency": "USD",
+      "snapshot_date": "Not provided",
+      "use": "Historical product catalog only; prices must not be described as live."
+    },
+    "Amazon": {
+      "input": "amazon1.zip",
+      "records_loaded": 42675,
+      "records_in_catalog": 40795,
+      "currency": "USD inferred from amazon.com listings",
+      "snapshot_date": "2025-08-21 to 2025-08-30",
+      "use": "Historical product and discount snapshot; not current prices."
+    },
+    "SHEIN": {
+      "input": "shein.zip",
+      "records_loaded": 111189,
+      "records_in_catalog": 103298,
+      "currency": "USD inferred from us.shein.com URLs and dollar prices",
+      "snapshot_date": "Not provided",
+      "use": "Historical/undated apparel snapshot; not current prices."
+    },
+    "Alibaba": {
+      "input": "alibaba.zip",
+      "records_loaded": 997,
+      "records_in_catalog": 997,
+      "currency": "USD inferred from dollar-formatted price tiers",
+      "snapshot_date": "Not provided",
+      "use": "B2B supplier price tiers; not directly comparable with consumer retail prices; MOQ may apply."
+    }
+  },
+  "excluded": {
+    "amazon2.zip": "Excluded because the sample contains placeholder amazon.example image URLs, generic template descriptions, and implausible synthetic-looking product records; it should not be represented as verified real Amazon data.",
+    "ebay.zip": "Excluded from retail comparison because it is a 2016 German used-car listings dataset, has no retailer product URLs, and is not comparable to current consumer-product listings.",
+    "bestbuyy.zip": "Image reference only (interface/filter mockup), not a product dataset."
+  },
+  "important": "All supplied dataset prices are static snapshots, not live quotes. The app displays provenance and snapshot status. It does not generate prices or synthetic history."
+}
