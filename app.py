@@ -1,3 +1,17 @@
+from pathlib import Path
+from difflib import SequenceMatcher
+import re
+import pandas as pd
+import streamlit as st
+
+DATA = Path(__file__).parent / "data"
+
+st.set_page_config(
+    page_title="PRICEWISE",
+    page_icon="🛍️",
+    layout="wide"
+)
+
 
 @st.cache_data
 def load_data():
