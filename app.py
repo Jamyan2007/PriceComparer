@@ -1,3 +1,4 @@
+
 from pathlib import Path
 from difflib import SequenceMatcher
 import re
@@ -7,6 +8,10 @@ import streamlit as st
 
 # SETTINGS
 DATA = Path(__file__).parent / "data"
+MAX_PER_STORE = 2
+MAX_PRODUCTS = 5
+MATCH_THRESHOLD = 0.55
+UNEGUI_THRESHOLD = 0.65
 
 st.set_page_config(
     page_title="PRICEWISE",
@@ -16,13 +21,17 @@ st.set_page_config(
 
 
 # HELPERS
-def clean(x):
-    return re.sub(r"[^a-z0-9]+", " ", str(x).lower()).strip()
+def clean(value):
+    return re.sub(
+        r"[^a-z0-9]+", " ", str(value).lower()
+    ).strip()
 
 
 def to_mnt(price, currency, rate):
     if pd.isna(price):
         return None
+
+    currency = str(currency).upper()
 
     if currency == "USD":
         return float(price) * rate
@@ -33,10 +42,10 @@ def to_mnt(price, currency, rate):
     return None
 
 
-def product_key(r):
-    gtin = str(r.get("gtin", "")).strip()
-    model = str(r.get("model", "")).strip()
-    brand = str(r.get("brand", "")).strip()
+def product_key(row):
+    gtin = str(row.get("gtin", "")).strip()
+    model = str(row.get("model", "")).strip()
+    brand = str(row.get("brand", "")).strip()
 
     if gtin and gtin.lower() not in ["nan", "none"]:
         return "gtin:" + gtin
@@ -44,12 +53,16 @@ def product_key(r):
     if model and model.lower() not in ["nan", "none"]:
         return f"model:{brand}|{model}"
 
-    title = r.get("search_title", "")
+    title = row.get("search_title", "")
 
     if pd.isna(title) or not str(title).strip():
-        title = r["title"]
+        title = row["title"]
 
     return "title:" + clean(title)
+
+
+def similarity(a, b):
+    return SequenceMatcher(None, a, b).ratio()
 
 
 # LOAD INTERNATIONAL CATALOGUE
@@ -109,7 +122,7 @@ def load_data():
     return df
 
 
-# LOAD UNEGUI DATA
+# LOAD UNEGUI
 @st.cache_data
 def load_unegui():
     path = DATA / "unegui.csv"
@@ -127,15 +140,11 @@ def load_unegui():
         )
 
     if "price_mnt" not in d:
-        if "price" in d:
-            d["price_mnt"] = d["price"]
-        else:
-            d["price_mnt"] = None
+        d["price_mnt"] = d["price"] if "price" in d else None
 
     d["title"] = d["title"].fillna("").astype(str)
     d["price_mnt"] = pd.to_numeric(
-        d["price_mnt"],
-        errors="coerce"
+        d["price_mnt"], errors="coerce"
     )
 
     d = d[d["price_mnt"] > 0].copy()
@@ -144,7 +153,7 @@ def load_unegui():
     return d
 
 
-# MATCH UNEGUI PRODUCTS
+# MATCH UNEGUI
 def match_unegui(title, local):
     if local.empty:
         return None
@@ -152,23 +161,51 @@ def match_unegui(title, local):
     target = clean(title)
 
     scores = local["clean_title"].map(
-        lambda x: SequenceMatcher(
-            None,
-            target,
-            x
-        ).ratio()
+        lambda value: similarity(target, value)
     )
 
     idx = scores.idxmax()
 
-    # More flexible matching than the previous 0.90 threshold
-    if scores[idx] >= 0.65:
+    if scores.loc[idx] >= UNEGUI_THRESHOLD:
         return local.loc[idx]
 
     return None
 
 
-# LOAD FILES
+# FIND SIMILAR STORE LISTINGS
+def find_offers(title, found):
+    target = clean(title)
+
+    # Calculate similarity only once for each candidate
+    scores = found["clean_title"].map(
+        lambda value: similarity(target, value)
+    )
+
+    similar = found.loc[
+        scores >= MATCH_THRESHOLD
+    ].copy()
+
+    if similar.empty:
+        return similar
+
+    # Remove duplicate listings
+    similar = similar.drop_duplicates(
+        subset=["retailer", "title", "url"]
+    )
+
+    # Cheapest two listings per store
+    similar = similar.sort_values("price_mnt")
+
+    offers = (
+        similar.groupby("retailer", sort=False)
+        .head(MAX_PER_STORE)
+        .sort_values("price_mnt")
+    )
+
+    return offers
+
+
+# LOAD DATA
 try:
     df = load_data()
     local = load_unegui()
@@ -186,9 +223,7 @@ st.caption("Search and compare product prices across stores.")
 # SIDEBAR
 st.sidebar.header("Search")
 
-query = st.sidebar.text_input(
-    "Product name"
-).strip()
+query = st.sidebar.text_input("Product name").strip()
 
 stores = sorted(df["retailer"].unique())
 
@@ -206,21 +241,15 @@ rate = st.sidebar.number_input(
 )
 
 
-# REQUIRE SEARCH
+# SEARCH
 if not query:
     st.info("Enter a product name to search.")
     st.stop()
 
-
-# SEARCH PRODUCTS
 mask = pd.Series(False, index=df.index)
 
 for col in [
-    "title",
-    "search_title",
-    "category",
-    "brand",
-    "model"
+    "title", "search_title", "category", "brand", "model"
 ]:
     mask |= df[col].str.contains(
         query,
@@ -229,15 +258,14 @@ for col in [
         na=False
     )
 
-found = df[
+found = df.loc[
     mask & df["retailer"].isin(selected)
 ].copy()
 
 found["price_mnt"] = [
     to_mnt(price, currency, rate)
     for price, currency in zip(
-        found["price"],
-        found["currency"]
+        found["price"], found["currency"]
     )
 ]
 
@@ -252,84 +280,75 @@ if found.empty:
 st.subheader("Price Comparison")
 
 top = (
-    found
-    .sort_values("price_mnt")
+    found.sort_values("price_mnt")
     .drop_duplicates("group")
-    .head(5)
+    .head(MAX_PRODUCTS)
 )
 
 
 for _, product in top.iterrows():
 
     title = product["title"]
-    target = clean(title)
 
-    # FIND SIMILAR PRODUCTS
-    offers = found[
-        found["clean_title"].map(
-            lambda x: SequenceMatcher(
-                None,
-                target,
-                x
-            ).ratio() >= 0.55
-        )
-    ]
-
-    offers = (
-        offers
-        .sort_values("price_mnt")
-        .drop_duplicates("retailer")
-        .head(5)
-    )
+    # GET STORE OFFERS
+    offers = find_offers(title, found)
 
     if offers.empty:
         continue
 
-    # FIND UNEGUI PRICE
+    # FIND UNEGUI REFERENCE
     unegui = match_unegui(title, local)
 
+    # CHOOSE PRICE REFERENCE
+    if unegui is not None:
+
+        base = float(unegui["price_mnt"])
+        base_label = "Unegui reference price"
+        base_description = unegui["title"]
+
+    else:
+
+        cheapest = offers.iloc[0]
+
+        base = float(cheapest["price_mnt"])
+        base_label = "Lowest international price"
+
+        base_description = (
+            f"{cheapest['retailer']} — {cheapest['title']}"
+        )
+
+    # PRODUCT CARD
     with st.container(border=True):
 
         image_col, info_col = st.columns([1, 3])
 
-        # PRODUCT IMAGE
+        # IMAGE
         with image_col:
 
-            image = product["image_url"]
+            image_url = product["image_url"]
 
-            if image.startswith("http"):
-                st.image(image, width=190)
+            if image_url.startswith("http"):
+                st.image(image_url, width=190)
 
-        # PRODUCT INFORMATION
+        # PRODUCT DETAILS
         with info_col:
 
             st.markdown(f"### {title}")
 
-            if unegui is not None:
+            st.markdown(
+                f"""
+                <div style="
+                    color:#3B82F6;
+                    font-size:27px;
+                    font-weight:700;
+                ">
+                    {base_label}: ₮{base:,.0f}
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
 
-                base = float(unegui["price_mnt"])
-
-                st.markdown(
-                    f"""
-                    <div style="
-                        color:#3B82F6;
-                        font-size:27px;
-                        font-weight:700;
-                    ">
-                        Unegui: ₮{base:,.0f}
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
-
-                st.caption(unegui["title"])
-
-            else:
-                base = None
-
-                st.info(
-                    "No reliable Unegui price match found."
-                )
+            st.caption(base_description)
 
             # ORIGINAL CATALOGUE PRICE
             original = product["original_price"]
@@ -343,7 +362,6 @@ for _, product in top.iterrows():
                 )
 
                 if old:
-
                     st.markdown(
                         f"""
                         <div style="
@@ -360,7 +378,8 @@ for _, product in top.iterrows():
         st.divider()
 
         st.markdown(
-            "**Compare similar products across stores**"
+            f"**Compare listings across stores** · "
+            f"{len(offers)} offers"
         )
 
         # STORE OFFERS
@@ -370,20 +389,12 @@ for _, product in top.iterrows():
 
             cols = st.columns([1.5, 4.5, 2, 1.5])
 
-            cols[0].write(
-                f"**{offer['retailer']}**"
-            )
+            cols[0].write(f"**{offer['retailer']}**")
+            cols[1].write(offer["title"])
+            cols[2].markdown(f"**₮{price:,.0f}**")
 
-            cols[1].write(
-                offer["title"]
-            )
-
-            cols[2].markdown(
-                f"**₮{price:,.0f}**"
-            )
-
-            # PRICE DIFFERENCE AGAINST UNEGUI
-            if base is not None and base > 0:
+            # PERCENTAGE AGAINST REFERENCE PRICE
+            if base > 0:
 
                 diff = (price - base) / base * 100
 
@@ -422,23 +433,19 @@ for _, product in top.iterrows():
 
 # OTHER MATCHING LISTINGS
 st.divider()
-
 st.subheader("Other Matching Listings")
 
-for _, item in (
-    found
-    .sort_values("price_mnt")
+other = (
+    found.sort_values("price_mnt")
     .head(100)
-    .iterrows()
-):
+)
+
+for _, item in other.iterrows():
 
     cols = st.columns([1, 5, 2])
 
     if item["image_url"].startswith("http"):
-        cols[0].image(
-            item["image_url"],
-            width=70
-        )
+        cols[0].image(item["image_url"], width=70)
 
     cols[1].write(
         f"**{item['title']}**\n\n{item['retailer']}"
