@@ -1,4 +1,3 @@
-
 from difflib import SequenceMatcher
 from pathlib import Path
 import re
@@ -75,18 +74,18 @@ def search_unegui(listings, query):
     if not query_clean:
         return listings.iloc[0:0]
 
+    # The supplied Unegui file is mainly vehicle listings. A general car search
+    # should therefore show those listings even when the word "car" is absent.
     vehicle_words = {"car", "cars", "vehicle", "vehicles", "auto", "automobile"}
     if query_clean in vehicle_words:
         return listings
 
     words = [word for word in query_clean.split() if len(word) > 1]
     mask = listings["title"].str.contains(query, case=False, regex=False, na=False)
-
     if not mask.any() and words:
         mask = listings["title"].apply(
             lambda title: any(word in clean_text(title).split() for word in words)
         )
-
     return listings[mask].copy()
 
 
@@ -95,222 +94,3 @@ def product_group_key(row):
     if gtin and gtin.lower() not in {"nan", "none"}:
         return "gtin:" + gtin
     return "title:" + clean_text(row.get("title", ""))
-
-
-def closest_unegui_match(title, local_listings):
-    if local_listings.empty:
-        return None, 0
-
-    clean_title = clean_text(title)
-    best_index = None
-    best_score = 0
-
-    for index, local_title in zip(local_listings.index, local_listings["title"]):
-        score = SequenceMatcher(
-            None, clean_title, clean_text(local_title)
-        ).ratio()
-
-        if score > best_score:
-            best_index, best_score = index, score
-
-    if best_score >= 0.78:
-        return best_index, best_score
-
-    return None, best_score
-
-
-st.title("🛍️ PRICEWISE")
-st.caption("Search products and compare prices across Mongolian and international listings.")
-
-catalog_path = DATA / "catalog.csv.gz"
-
-if not catalog_path.exists():
-    st.error("The product catalogue is missing. Put catalog.csv.gz inside the data folder.")
-    st.stop()
-
-products = load_catalog()
-local_listings = load_unegui()
-
-st.sidebar.header("Find a product")
-
-search_word = st.sidebar.text_input("Product name", "headphones").strip()
-
-all_stores = sorted(products["retailer"].dropna().unique().tolist())
-
-selected_stores = st.sidebar.multiselect(
-    "Stores", all_stores, default=all_stores
-)
-
-exchange_rate = st.sidebar.number_input(
-    "MNT per 1 USD", min_value=1.0, value=3614.09, step=1.0
-)
-
-if not search_word:
-    st.info("Enter a product name to search.")
-    st.stop()
-
-
-# Unegui results appear first.
-
-local_results = search_unegui(local_listings, search_word)
-
-if not local_results.empty:
-    st.subheader("🇲🇳 Unegui — Mongolia")
-    st.caption("Mongolian asking prices")
-
-    for _, item in local_results.sort_values("price_mnt").head(30).iterrows():
-        left, middle, right = st.columns([5, 2, 1])
-
-        left.markdown(f"**{item['title']}**")
-        middle.markdown(f"**₮{item['price_mnt']:,.0f}**")
-
-        if isinstance(item.get("url"), str) and item["url"].startswith("http"):
-            right.link_button("View", item["url"])
-
-    st.divider()
-
-
-# International store search.
-
-searchable_title = products["title"].str.contains(
-    search_word, case=False, regex=False, na=False
-)
-
-if "search_title" in products.columns:
-    searchable_title = searchable_title | products["search_title"].fillna("").astype(str).str.contains(
-        search_word, case=False, regex=False, na=False
-    )
-
-if "category" in products.columns:
-    searchable_title = searchable_title | products["category"].fillna("").astype(str).str.contains(
-        search_word, case=False, regex=False, na=False
-    )
-
-results = products[
-    searchable_title & products["retailer"].isin(selected_stores)
-].copy()
-
-if results.empty:
-    if local_results.empty:
-        st.warning("No matching products were found. Try another search word or select more stores.")
-    else:
-        st.info("No matching international store listings were found.")
-    st.stop()
-
-
-# Convert prices to MNT.
-
-results["price_mnt"] = results.apply(
-    lambda row: to_mnt(row["price"], row["currency"], exchange_rate),
-    axis=1
-)
-
-results["original_price_mnt"] = results.apply(
-    lambda row: to_mnt(row["original_price"], row["currency"], exchange_rate),
-    axis=1
-)
-
-results = results[results["price_mnt"].notna()].copy()
-
-results["product_group"] = results.apply(product_group_key, axis=1)
-
-
-# Calculate percentage differences.
-
-percent_values = []
-
-for _, row in results.iterrows():
-    local_index, _ = closest_unegui_match(row["title"], local_results)
-
-    if local_index is not None:
-        reference_price = float(local_results.at[local_index, "price_mnt"])
-    else:
-        group_prices = results.loc[
-            results["product_group"] == row["product_group"],
-            "price_mnt"
-        ]
-        reference_price = float(group_prices.min())
-
-    difference = (
-        (float(row["price_mnt"]) - reference_price)
-        / reference_price
-    ) * 100
-
-    percent_values.append(difference)
-
-
-results["difference_percent"] = percent_values
-
-results = results.sort_values("price_mnt").reset_index(drop=True)
-
-
-# Display international products after Unegui.
-
-st.subheader("🌐 International stores")
-
-st.caption(
-    f"{len(results):,} matching listings · Sorted from lowest to highest price"
-)
-
-
-for _, item in results.head(100).iterrows():
-
-    with st.container(border=True):
-
-        image_col, details_col, price_col = st.columns([1.2, 4.5, 2])
-
-        image_url = item.get("image_url")
-
-        if isinstance(image_url, str) and image_url.startswith(("http://", "https://")):
-            image_col.image(image_url, width=150)
-        else:
-            image_col.write("No image available")
-
-        details_col.markdown(f"**{item['title']}**")
-        details_col.write(str(item["retailer"]))
-
-        if isinstance(item.get("url"), str) and item["url"].startswith("http"):
-            details_col.markdown(f"[Open product page]({item['url']})")
-
-        price_col.markdown(f"### ₮{item['price_mnt']:,.0f}")
-
-        difference = float(item["difference_percent"])
-
-        if difference < -0.05:
-            price_col.markdown(
-                f"<span style='color:#16a34a;font-weight:700'>{difference:.1f}% cheaper</span>",
-                unsafe_allow_html=True,
-            )
-
-        elif difference > 0.05:
-            price_col.markdown(
-                f"<span style='color:#dc2626;font-weight:700'>+{difference:.1f}% more expensive</span>",
-                unsafe_allow_html=True,
-            )
-
-        else:
-            price_col.markdown(
-                "<span style='color:#16a34a;font-weight:700'>Cheapest / same price</span>",
-                unsafe_allow_html=True,
-            )
-
-        original_mnt = item.get("original_price_mnt")
-
-        if pd.notna(original_mnt) and original_mnt > item["price_mnt"]:
-            discount = (
-                (original_mnt - item["price_mnt"]) / original_mnt
-            ) * 100
-
-            price_col.caption(f"{discount:.0f}% off original price")
-
-        elif pd.notna(original_mnt) and original_mnt < item["price_mnt"]:
-            increase = (
-                (item["price_mnt"] - original_mnt) / original_mnt
-            ) * 100
-
-            price_col.caption(f"{increase:.0f}% above original price")
-
-
-st.caption(
-    "Showing the first 100 matching listings. Use the store filters to narrow the results."
-)
