@@ -1,162 +1,218 @@
-from difflib import SequenceMatcher
-from pathlib import Path
 
+from pathlib import Path
+from difflib import SequenceMatcher
+import re
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 
 DATA = Path(__file__).parent / "data"
-st.set_page_config(page_title="Price Compare", page_icon="🛒", layout="wide")
+
+st.set_page_config(page_title="PRICEWISE", page_icon="🛍️", layout="wide")
 
 
-def clean_code(value):
-    """Product code as text, or '' when missing."""
-    text = str(value).strip().removesuffix(".0")
-    return "" if text.lower() in ("", "nan", "none") else text
-
-
+# LOAD DATA
 @st.cache_data
-def load_catalog():
-    df = pd.read_csv(DATA / "catalog.csv.gz", dtype={"gtin": str})
-    for col in ["category", "market_type", "image_url", "gtin", "original_price"]:
+def load_data():
+    path = DATA / "catalog.csv.gz"
+
+    if not path.exists() or path.stat().st_size < 1000:
+        raise ValueError("Original catalog.csv.gz is missing or empty.")
+
+    df = pd.read_csv(path, compression="gzip", low_memory=False)
+
+    if df.empty or "title" not in df:
+        raise ValueError("Invalid product catalogue.")
+
+    for col in ["brand", "model", "gtin", "category", "search_title",
+                "image_url", "url", "original_price"]:
         if col not in df:
-            df[col] = None
+            df[col] = ""
+
     df["price"] = pd.to_numeric(df["price"], errors="coerce")
     df["original_price"] = pd.to_numeric(df["original_price"], errors="coerce")
-    df["title"] = df["title"].fillna("").astype(str)
+    df = df[df["price"] > 0].copy()
+
+    df["currency"] = df["currency"].fillna("USD").str.upper()
     df["retailer"] = df["retailer"].fillna("Unknown")
-    df["gtin"] = df["gtin"].map(clean_code)
-    if df["market_type"].notna().any():
-        df = df[df["market_type"] == "retail"]
-    return df[df["price"] > 0].reset_index(drop=True)
+    df["title"] = df["title"].fillna("").astype(str)
+
+    def group(r):
+        if pd.notna(r["gtin"]) and str(r["gtin"]).strip():
+            return "gtin:" + str(r["gtin"])
+        if pd.notna(r["model"]) and str(r["model"]).strip():
+            return f"model:{r['brand']}|{r['model']}"
+        return "title:" + clean(r["search_title"] or r["title"])
+
+    df["group"] = df.apply(group, axis=1)
+    return df
 
 
 @st.cache_data
 def load_unegui():
-    df = pd.read_csv(DATA / "unegui.csv")
-    df["price_mnt"] = pd.to_numeric(df["price_mnt"], errors="coerce")
-    df["title"] = df["title"].fillna("").astype(str)
-    return df[df["price_mnt"] > 0]
+    path = DATA / "unegui.csv"
+    if not path.exists():
+        return pd.DataFrame(columns=["title", "price_mnt"])
+
+    d = pd.read_csv(path, low_memory=False)
+    if "price_mnt" not in d:
+        d["price_mnt"] = d["price"] if "price" in d else None
+
+    if "title" not in d:
+        return pd.DataFrame(columns=["title", "price_mnt"])
+
+    d["price_mnt"] = pd.to_numeric(d["price_mnt"], errors="coerce")
+    d["title"] = d["title"].fillna("").astype(str)
+    return d[d["price_mnt"] > 0].copy()
 
 
-def find_similar(chosen, products):
-    others = products[(products["retailer"] != chosen["retailer"])
-                      & (products["currency"] == chosen["currency"])]
-    name = chosen["title"].lower()
-    matcher = SequenceMatcher(None)
-    matcher.set_seq2(name)
-    found = []
-    for index, title, code in zip(others.index, others["title"], others["gtin"]):
-        if chosen["gtin"] and code == chosen["gtin"]:
-            found.append((1.0, index))
-            continue
-        matcher.set_seq1(title.lower())
-        # the two quick checks skip titles that cannot reach 0.88
-        if matcher.real_quick_ratio() >= 0.88 and matcher.quick_ratio() >= 0.88:
-            score = matcher.ratio()
-            if score >= 0.88:
-                found.append((score, index))
-    rows = others.loc[[i for _, i in sorted(found, reverse=True)]]
-    return rows.drop_duplicates("retailer")
+def clean(x):
+    return re.sub(r"[^a-z0-9]+", " ", str(x).lower()).strip()
 
 
-st.title("🛒 Product Price Comparison")
-st.caption("Saved dataset prices, not live prices. Check the store before buying.")
+def to_mnt(price, currency, rate):
+    if pd.isna(price):
+        return None
+    if currency in ["MNT", "₮"]:
+        return float(price)
+    if currency == "USD":
+        return float(price) * rate
+    return None
 
-if not (DATA / "catalog.csv.gz").exists():
-    st.error("Put catalog.csv.gz inside the data folder.")
+
+def match_unegui(title, local):
+    if local.empty:
+        return None
+    scores = local["title"].apply(
+        lambda x: SequenceMatcher(None, clean(title), clean(x)).ratio()
+    )
+    i = scores.idxmax()
+    return local.loc[i] if scores[i] >= 0.90 else None
+
+
+# APP
+try:
+    df, local = load_data(), load_unegui()
+except Exception as e:
+    st.error(f"Could not load data: {e}")
     st.stop()
 
-products = load_catalog()
+st.title("🛍️ PRICEWISE")
+st.caption("Search products and compare prices across stores.")
 
+# SIDEBAR
 st.sidebar.header("Search")
-word = st.sidebar.text_input("Product name", "headphones").strip()
-stores = st.sidebar.multiselect("Stores", sorted(products["retailer"].unique()),
-                                default=sorted(products["retailer"].unique()))
-rate = st.sidebar.number_input("MNT per 1 USD", min_value=1.0, value=3614.09,
-                               help="Check today's rate and update it.")
+query = st.sidebar.text_input("Product name").strip()
+stores = sorted(df["retailer"].unique())
+selected = st.sidebar.multiselect("Stores", stores, default=stores)
+rate = st.sidebar.number_input(
+    "USD to MNT exchange rate", min_value=1.0, value=3614.09
+)
 
-pool = products[products["retailer"].isin(stores)]
-results = pool[pool["title"].str.contains(word, case=False, regex=False)
-               | pool["category"].fillna("").astype(str).str.contains(word, case=False, regex=False)]
-
-if results.empty:
-    st.warning("No products found. Try another word or select more stores.")
+if not query:
+    st.info("Enter a product name to search.")
     st.stop()
 
-low, high = float(results["price"].min()), float(results["price"].max())
-if low < high:
-    low, high = st.sidebar.slider("Price range", low, high, (low, high))
-    results = results[results["price"].between(low, high)]
-if results.empty:
-    st.warning("Nothing in that price range.")
+# SEARCH
+mask = False
+for col in ["title", "search_title", "category", "brand", "model"]:
+    mask |= df[col].fillna("").astype(str).str.contains(
+        query, case=False, regex=False
+    )
+
+found = df[mask & df["retailer"].isin(selected)].copy()
+found["price_mnt"] = found.apply(
+    lambda r: to_mnt(r["price"], r["currency"], rate), axis=1
+)
+found = found.dropna(subset=["price_mnt"])
+
+if found.empty:
+    st.warning("No matching products found.")
     st.stop()
 
-overview, compare, mongolia = st.tabs(["Overview", "Compare stores", "Mongolia"])
+# TOP 5 PRODUCTS
+top = found.sort_values("price_mnt").drop_duplicates("group").head(5)
+st.subheader("⭐ Top 5 Matching Products")
 
-with overview:
-    a, b, c = st.columns(3)
-    a.metric("Products", f"{len(results):,}")
-    b.metric("Middle price", f"{results['price'].median():,.2f}")
-    c.metric("Cheapest", f"{results['price'].min():,.2f}")
-    st.plotly_chart(px.histogram(results, x="price", color="retailer",
-                                 title="How prices are spread"))
-    st.plotly_chart(px.box(results, x="retailer", y="price",
-                           title="Price range by store"))
-    table = results[["retailer", "title", "price", "original_price", "currency"]]
-    st.dataframe(table, hide_index=True)
-    st.download_button("Download these results",
-                       table.to_csv(index=False).encode("utf-8-sig"), "results.csv")
+for _, product in top.iterrows():
+    offers = found[found["group"] == product["group"]].sort_values("price_mnt")
+    cheapest = offers.iloc[0]["price_mnt"]
+    item = match_unegui(product["title"], local)
 
-labels = results["title"].str[:90] + " (" + results["retailer"] + ")"
-picked = st.sidebar.selectbox("Choose a product", results.index, format_func=lambda i: labels[i])
-chosen = results.loc[picked]
+    with st.container(border=True):
+        image = product["image_url"]
+        if isinstance(image, str) and image.startswith("http"):
+            st.image(image, width=160)
 
-with compare:
-    st.subheader(chosen["title"])
-    if isinstance(chosen["image_url"], str) and chosen["image_url"].startswith("http"):
-        st.image(chosen["image_url"], width=250)
-    if chosen["original_price"] > chosen["price"]:
-        off = (chosen["original_price"] - chosen["price"]) / chosen["original_price"]
-        st.success(f"Store discount: {off:.0%}")
+        st.markdown(f"### {product['title']}")
+        st.markdown(f"**Cheapest price: ₮{cheapest:,.0f}**")
 
-    matches = find_similar(chosen, pool)
-    table = pd.concat([chosen.to_frame().T, matches])[["retailer", "title", "price", "currency"]]
-    table["price"] = table["price"].astype(float)
-    table = table.sort_values("price")
-    table["difference"] = table["price"] - table["price"].min()
+        # ORIGINAL PRICE
+        original = product["original_price"]
+        if pd.notna(original) and original > 0:
+            old = to_mnt(original, product["currency"], rate)
+            if old and old > 0:
+                diff = (old - cheapest) / old * 100
+                if abs(diff) > 0.05:
+                    color = "#16a34a" if diff > 0 else "#dc2626"
+                    label = f"{abs(diff):.1f}% {'off' if diff > 0 else 'above'} original price"
+                    st.markdown(
+                        f"<span style='color:{color};font-weight:bold'>{label}</span>",
+                        unsafe_allow_html=True
+                    )
 
-    if matches.empty:
-        st.info("No close match in another store.")
-    else:
-        st.plotly_chart(px.bar(table, x="retailer", y="price", title="Same product, different stores"))
-        st.caption("Names are similar, but check model, size and colour.")
-    st.dataframe(table, hide_index=True)
+        # UNEGUI
+        if item is not None:
+            local_price = item["price_mnt"]
+            diff = (cheapest - local_price) / local_price * 100
+            st.write(f"**Unegui:** {item['title']} — ₮{local_price:,.0f}")
 
-with mongolia:
-    if not (DATA / "unegui.csv").exists():
-        st.info("Put unegui.csv inside the data folder to use this tab.")
-    else:
-        local = load_unegui()
-        term = st.text_input("Search Unegui titles (try чихэвч or a model name)", word)
-        near = local[local["title"].str.contains(term.strip(), case=False, regex=False)]
-        if near.empty:
-            st.info("No Unegui listings with that word.")
-        elif chosen["currency"] != "USD":
-            st.info("Choose a product priced in USD to compare.")
-        else:
-            near = near.sort_values("price_mnt")
-            st.plotly_chart(px.histogram(near, x="price_mnt", title="Unegui asking prices (₮)"))
-            index = st.selectbox("Pick the listing that is really the same product",
-                                 near.index, index=None,
-                                 format_func=lambda i: f"{near.at[i, 'title'][:80]} - {near.at[i, 'price_mnt']:,.0f} ₮")
-            if index is not None:
-                abroad = float(chosen["price"]) * rate
-                here = float(near.at[index, "price_mnt"])
-                x, y = st.columns(2)
-                x.metric("Dataset price in ₮", f"{abroad:,.0f}")
-                y.metric("Unegui price in ₮", f"{here:,.0f}", f"{(here - abroad) / abroad:+.1%}",
-                         delta_color="inverse")
-                if "url" in near:
-                    st.link_button("Open listing", near.at[index, "url"])
-        st.caption("Unegui ads may be used items. Shipping and taxes are not included.")
+            if abs(diff) <= 0.05:
+                st.write("Same price as Unegui.")
+            else:
+                color = "#16a34a" if diff < 0 else "#dc2626"
+                label = "cheaper" if diff < 0 else "more expensive"
+                st.markdown(
+                    f"<span style='color:{color};font-weight:bold'>"
+                    f"Store is {abs(diff):.1f}% {label} than Unegui</span>",
+                    unsafe_allow_html=True
+                )
+
+        # STORE COMPARISON
+        st.markdown("**Compare Stores**")
+        for _, offer in offers.iterrows():
+            price = offer["price_mnt"]
+            diff = (price - cheapest) / cheapest * 100
+            cols = st.columns([2, 4, 2, 2])
+
+            cols[0].write(offer["retailer"])
+            cols[1].write(offer["title"])
+            cols[2].write(f"**₮{price:,.0f}**")
+
+            if diff < 0.05:
+                cols[3].markdown(
+                    "<span style='color:#16a34a'>Cheapest</span>",
+                    unsafe_allow_html=True
+                )
+            else:
+                cols[3].markdown(
+                    f"<span style='color:#dc2626'>+{diff:.1f}%</span>",
+                    unsafe_allow_html=True
+                )
+
+            if isinstance(offer["url"], str) and offer["url"].startswith("http"):
+                st.caption(f"[View on {offer['retailer']}]({offer['url']})")
+
+
+# OTHER LISTINGS
+st.divider()
+st.subheader("Other Matching Listings")
+
+for _, item in found.sort_values("price_mnt").head(100).iterrows():
+    cols = st.columns([1, 5, 2])
+    image = item["image_url"]
+
+    if isinstance(image, str) and image.startswith("http"):
+        cols[0].image(image, width=70)
+
+    cols[1].write(f"**{item['title']}**\n\n{item['retailer']}")
+    cols[2].write(f"**₮{item['price_mnt']:,.0f}**")
